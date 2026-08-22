@@ -3,6 +3,15 @@ set -euo pipefail
 
 # Smoke test: starts the service, checks health, creates a rule, evaluates a
 # flow, and asserts the expected decision. Cleans up processes and temp data.
+#
+# PostgreSQL is provisioned from the first available source:
+#   1. An existing DATABASE_URL in the environment (used as-is).
+#   2. Locally installed PostgreSQL binaries (initdb/pg_ctl/createdb).
+#   3. A PostgreSQL installed on demand via the system package manager.
+#   4. A throwaway PostgreSQL container started with Docker.
+#
+# If none of these is possible the script fails loudly instead of skipping,
+# so a "smoke skip" can never be mistaken for a successful run.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${SMOKE_PORT:-18080}"
@@ -11,6 +20,26 @@ DB_DIR="$(mktemp -d)"
 LOG_FILE="$(mktemp)"
 SERVER_PID=""
 TMP_POSTGRES=""
+DOCKER_CONTAINER=""
+EXTERNAL_DB=0
+
+# run_pg runs a PostgreSQL utility either directly (non-root) or as the
+# postgres system user (root), which initdb/postgres refuse to run as.
+run_pg() {
+  if [[ "$(id -u)" == "0" ]] && id postgres >/dev/null 2>&1; then
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u postgres -- "$@"
+    else
+      # busybox su: build a single quoted command string.
+      local cmd=""
+      local a
+      for a in "$@"; do cmd+=" $(printf '%q' "$a")"; done
+      su postgres -c "${cmd# }"
+    fi
+  else
+    "$@"
+  fi
+}
 
 cleanup() {
   echo "[smoke] cleaning up"
@@ -19,14 +48,40 @@ cleanup() {
     wait "${SERVER_PID}" 2>/dev/null || true
   fi
   if [[ -n "${TMP_POSTGRES}" ]] && [[ -d "${TMP_POSTGRES}" ]]; then
-    "${TMP_POSTGRES}/bin/pg_ctl" -D "${TMP_POSTGRES}/data" stop -m immediate >/dev/null 2>&1 || true
+    run_pg "${TMP_POSTGRES}/bin/pg_ctl" -D "${TMP_POSTGRES}/data" stop -m immediate >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${DOCKER_CONTAINER}" ]] && command -v docker >/dev/null 2>&1; then
+    docker rm -f "${DOCKER_CONTAINER}" >/dev/null 2>&1 || true
   fi
   rm -rf "${DB_DIR}" "${LOG_FILE}"
 }
 trap cleanup EXIT
 
+# find_postgres prints the directory containing initdb/pg_ctl/createdb, or
+# returns non-zero when PostgreSQL binaries are not on the PATH or in common
+# install locations.
 find_postgres() {
-  for d in /usr/lib/postgresql/*/bin /usr/local/pgsql/bin /opt/homebrew/opt/postgresql*/bin; do
+  local d
+  # pg_config --bindir is the most reliable source when a full server install exists.
+  if command -v pg_config >/dev/null 2>&1; then
+    d="$(pg_config --bindir 2>/dev/null || true)"
+    if [[ -n "${d}" && -x "${d}/initdb" ]]; then
+      echo "${d}"
+      return 0
+    fi
+  fi
+  for d in \
+    /usr/lib/postgresql/*/bin \
+    /usr/local/pgsql/bin \
+    /usr/pgsql-*/bin \
+    /usr/local/bin \
+    /opt/homebrew/opt/postgresql*/bin \
+    /opt/homebrew/opt/postgresql@*/bin \
+    /usr/local/opt/postgresql*/bin \
+    /usr/local/opt/postgresql@*/bin \
+    /opt/local/lib/postgresql*/bin \
+    /usr/local/Cellar/postgresql*/*/bin \
+    /usr/local/Cellar/postgresql@*/*/bin; do
     if [[ -x "${d}/initdb" ]]; then
       echo "${d}"
       return 0
@@ -39,18 +94,111 @@ find_postgres() {
   return 1
 }
 
-PG_BIN="$(find_postgres)" || { echo "[smoke] PostgreSQL not found; skipping DB-backed smoke"; exit 0; }
-TMP_POSTGRES="${DB_DIR}/pg"
-mkdir -p "${TMP_POSTGRES}/data"
+# install_postgres attempts to install PostgreSQL using the available package
+# manager. It returns 0 on success (after which find_postgres should work).
+install_postgres() {
+  echo "[smoke] PostgreSQL binaries not found; attempting in-place install"
+  if command -v apt-get >/dev/null 2>&1; then
+    if [[ "$(id -u)" == "0" ]]; then
+      apt-get update -qq >/dev/null 2>&1
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql postgresql-client >/dev/null 2>&1
+    else
+      sudo -n apt-get update -qq >/dev/null 2>&1
+      sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql postgresql-client >/dev/null 2>&1
+    fi
+    return 0
+  fi
+  if command -v apk >/dev/null 2>&1; then
+    if [[ "$(id -u)" == "0" ]]; then
+      apk add --no-cache postgresql postgresql-client >/dev/null 2>&1
+    else
+      sudo -n apk add --no-cache postgresql postgresql-client >/dev/null 2>&1
+    fi
+    return 0
+  fi
+  if command -v dnf >/dev/null 2>&1; then
+    if [[ "$(id -u)" == "0" ]]; then
+      dnf install -y -q postgresql-server postgresql >/dev/null 2>&1
+    else
+      sudo -n dnf install -y -q postgresql-server postgresql >/dev/null 2>&1
+    fi
+    return 0
+  fi
+  if command -v yum >/dev/null 2>&1; then
+    if [[ "$(id -u)" == "0" ]]; then
+      yum install -y -q postgresql-server postgresql >/dev/null 2>&1
+    else
+      sudo -n yum install -y -q postgresql-server postgresql >/dev/null 2>&1
+    fi
+    return 0
+  fi
+  return 1
+}
 
-"${PG_BIN}/initdb" -D "${TMP_POSTGRES}/data" -U postgres --auth=trust >/dev/null 2>&1
-"${PG_BIN}/pg_ctl" -D "${TMP_POSTGRES}/data" -o "-p 15432 -k ${DB_DIR}" -l "${DB_DIR}/postgres.log" start >/dev/null 2>&1
+# start_docker_postgres launches a disposable postgres container and exports
+# DATABASE_URL. Returns 0 on success.
+start_docker_postgres() {
+  command -v docker >/dev/null 2>&1 || return 1
+  local pg_port="${SMOKE_PG_PORT:-15433}"
+  DOCKER_CONTAINER="npre-smoke-pg-$$"
+  if ! docker run -d --rm --name "${DOCKER_CONTAINER}" \
+      -e POSTGRES_HOST_AUTH_METHOD=trust \
+      -e POSTGRES_DB=npre_smoke \
+      -p "127.0.0.1:${pg_port}:5432" \
+      postgres:16-alpine >/dev/null 2>&1; then
+    DOCKER_CONTAINER=""
+    return 1
+  fi
+  # Wait until the database accepts connections.
+  local i
+  for i in $(seq 1 60); do
+    if docker exec "${DOCKER_CONTAINER}" pg_isready -U postgres -d npre_smoke >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+  done
+  export DATABASE_URL="postgres://postgres@127.0.0.1:${pg_port}/npre_smoke?sslmode=disable"
+  EXTERNAL_DB=1
+  return 0
+}
 
-sleep 2
-"${PG_BIN}/createdb" -h 127.0.0.1 -p 15432 -U postgres npre_smoke >/dev/null 2>&1
+# ---- Resolve PostgreSQL -----------------------------------------------------
 
-export DATABASE_URL="postgres://postgres@127.0.0.1:15432/npre_smoke?sslmode=disable"
+if [[ -n "${DATABASE_URL:-}" ]]; then
+  echo "[smoke] using existing DATABASE_URL"
+  EXTERNAL_DB=1
+else
+  if ! PG_BIN="$(find_postgres)"; then
+    install_postgres || true
+    PG_BIN="$(find_postgres)" || true
+  fi
+
+  if [[ -n "${PG_BIN}" && -x "${PG_BIN}/initdb" ]]; then
+    # Start a temporary instance bound to a private port and socket dir.
+    TMP_POSTGRES="${DB_DIR}/pg"
+    mkdir -p "${TMP_POSTGRES}/data"
+
+    chown -R postgres:postgres "${TMP_POSTGRES}/data" 2>/dev/null || true
+    chmod 755 "${DB_DIR}" 2>/dev/null || true
+
+    run_pg "${PG_BIN}/initdb" -D "${TMP_POSTGRES}/data" -U postgres --auth=trust >/dev/null 2>&1
+    run_pg "${PG_BIN}/pg_ctl" -D "${TMP_POSTGRES}/data" \
+      -o "-p 15432 -k ${DB_DIR} -c listen_addresses=127.0.0.1" \
+      -l "${DB_DIR}/postgres.log" start >/dev/null 2>&1
+    sleep 2
+    run_pg "${PG_BIN}/createdb" -h 127.0.0.1 -p 15432 -U postgres npre_smoke >/dev/null 2>&1
+    export DATABASE_URL="postgres://postgres@127.0.0.1:15432/npre_smoke?sslmode=disable"
+  elif start_docker_postgres; then
+    echo "[smoke] using disposable Docker PostgreSQL"
+  else
+    echo "[smoke] FATAL: no PostgreSQL available (provide DATABASE_URL, install PostgreSQL, or enable Docker)" >&2
+    exit 1
+  fi
+fi
+
 export PORT="${PORT}"
+
+# ---- Build and start the service -------------------------------------------
 
 cd "${ROOT_DIR}"
 go build -o "${DB_DIR}/server" ./cmd/server
@@ -61,6 +209,11 @@ echo "[smoke] waiting for health check"
 for i in $(seq 1 60); do
   if curl -sf "${BASE_URL}/healthz" >/dev/null 2>&1; then
     break
+  fi
+  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+    echo "[smoke] server exited early:" >&2
+    cat "${LOG_FILE}" >&2
+    exit 1
   fi
   sleep 0.5
 done
