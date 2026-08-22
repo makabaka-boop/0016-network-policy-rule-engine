@@ -1,0 +1,11 @@
+.git
+.env
+go test cache
+*.log
+bin/
+dist/
+vendor/
+node_modules/
+PROJECT_SPEC.md
+Dockerfile
+docker-compose.yml
