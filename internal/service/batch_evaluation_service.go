@@ -74,7 +74,6 @@ func (s *BatchEvaluationService) Evaluate(ctx context.Context, in BatchEvaluateI
 
 	result := &BatchEvaluateResult{Decisions: make([]FlowDecision, 0, len(in.Flows))}
 	evals := make([]model.FlowEvaluation, 0, len(in.Flows))
-	var matchedRuleID uuid.UUID
 
 	for i, flow := range in.Flows {
 		flowInput := engine.FlowInput{
@@ -94,14 +93,16 @@ func (s *BatchEvaluationService) Evaluate(ctx context.Context, in BatchEvaluateI
 			Decision:         decision,
 			ConflictDetected: conflict,
 		}
+		// Each flow must own a distinct matched rule id pointer; reusing a single
+		// loop-shared variable would alias every decision and persisted record to
+		// the last matched rule's id.
 		var matchedID *uuid.UUID
 		if matched != nil {
 			rid, err := uuid.Parse(matched.RuleID)
 			if err != nil {
 				return nil, err
 			}
-			matchedRuleID = rid
-			matchedID = &matchedRuleID
+			matchedID = &rid
 			fd.MatchedRuleID = matchedID
 			fd.MatchReason = MatchReasonFor(matched)
 		} else {
